@@ -154,6 +154,7 @@ Product (1) ──── (N) Inventory ──── (N:1) ReportPeriod
 - **차감(DEDUCT)**: 유효기간 빠른 순으로 StockOrder.remainingQuantity 감소, 0이면 consumed=true
 - **복원(RESTORE)**: 유효기간 늦은 순으로 복구 (역FIFO)
 - 차감/복원 시 UsageLog에 기록, Inventory.usedQuantity(보고용)는 변경하지 않음
+- 이력의 변경 전/후 값은 화면과 동일한 공식으로 계산(`resolveUsageBaseline()`) — `Inventory.usedQuantity`/`remainingStock` 컬럼은 차감·복구로 갱신되지 않으므로 기준값으로 쓰면 안 됨
 
 ### 입고완료 건 수정/삭제
 

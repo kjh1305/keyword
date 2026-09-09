@@ -739,9 +739,10 @@ public class InventoryService {
 
         Long productId = inventory.getProduct().getId();
 
-        // 변경 전 값 저장
-        BigDecimal beforeUsed = inventory.getUsedQuantity() != null ? inventory.getUsedQuantity() : BigDecimal.ZERO;
-        BigDecimal beforeRemaining = inventory.getRemainingStock() != null ? inventory.getRemainingStock() : BigDecimal.ZERO;
+        // 변경 전 값 - 화면과 동일한 출처(UsageLog 합계 + stock_order 합계)로 계산
+        UsageBaseline baseline = resolveUsageBaseline(inventory, LocalDate.now());
+        BigDecimal beforeUsed = baseline.used();
+        BigDecimal beforeRemaining = baseline.remaining();
 
         // FIFO 차감 (유효기간 빠른 순으로)
         List<StockOrder> activeOrders = stockOrderRepository.findActiveExpiryByProductId(productId);
@@ -806,9 +807,10 @@ public class InventoryService {
 
         Long productId = inventory.getProduct().getId();
 
-        // 변경 전 값 저장
-        BigDecimal beforeUsed = inventory.getUsedQuantity() != null ? inventory.getUsedQuantity() : BigDecimal.ZERO;
-        BigDecimal beforeRemaining = inventory.getRemainingStock() != null ? inventory.getRemainingStock() : BigDecimal.ZERO;
+        // 변경 전 값 - 화면과 동일한 출처(UsageLog 합계 + stock_order 합계)로 계산
+        UsageBaseline baseline = resolveUsageBaseline(inventory, LocalDate.now());
+        BigDecimal beforeUsed = baseline.used();
+        BigDecimal beforeRemaining = baseline.remaining();
 
         // 역FIFO 복구 (유효기간 늦은 순으로, 소진된 것 포함)
         List<StockOrder> orders = stockOrderRepository.findAllExpiryByProductIdDesc(productId);
@@ -848,9 +850,6 @@ public class InventoryService {
 
         // 사용량 이력 저장 (복구 시점의 현재 일자로 저장)
         BigDecimal newUsed = beforeUsed.subtract(quantityToRestore);
-        if (newUsed.compareTo(BigDecimal.ZERO) < 0) {
-            newUsed = BigDecimal.ZERO;
-        }
 
         UsageLog usageLog = UsageLog.builder()
                 .product(inventory.getProduct())
@@ -894,5 +893,55 @@ public class InventoryService {
             // ignore
         }
         return "SYSTEM";
+    }
+
+    /**
+     * 사용량 이력에 기록할 변경 전 기준값
+     */
+    private record UsageBaseline(BigDecimal used, BigDecimal remaining) {}
+
+    /**
+     * 이력 기록용 기준값 계산 - 재고현황 화면과 동일한 공식을 사용한다.
+     * Inventory.usedQuantity(보고용) / remainingStock 컬럼은 차감·복구로 갱신되지 않으므로
+     * 기준값으로 쓰면 이력의 변경 전/후가 서로 이어지지 않는다.
+     *
+     *   사용량   = 기간 범위의 UsageLog 합계 (DEDUCT - RESTORE)
+     *   남은재고 = (이월값 + 입고완료수량) - 사용량
+     */
+    private UsageBaseline resolveUsageBaseline(Inventory inventory, LocalDate actionDate) {
+        Long productId = inventory.getProduct().getId();
+
+        // 이력이 집계될 기간 (기록 일자가 속한 기간 → OPEN 기간 → 인벤토리의 기간)
+        ReportPeriod period = reportPeriodRepository.findPeriodsByDate(actionDate).stream().findFirst()
+                .orElseGet(() -> reportPeriodRepository.findOpenPeriod().orElse(inventory.getReportPeriod()));
+
+        LocalDate startDate;
+        LocalDate endDate;
+        Inventory target = inventory;
+
+        if (period != null) {
+            startDate = period.getStartDate();
+            endDate = (period.getEndDate() == null || "OPEN".equals(period.getStatus()))
+                    ? LocalDate.now() : period.getEndDate();
+            target = inventoryRepository.findByProductIdAndReportPeriodId(productId, period.getId()).orElse(inventory);
+        } else {
+            // 기간 정보가 없으면 월 단위(레거시)로 계산
+            YearMonth ym = YearMonth.from(actionDate);
+            startDate = ym.atDay(1);
+            endDate = ym.atEndOfMonth();
+        }
+
+        String startDateStr = startDate.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
+        String endDateStr = endDate.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
+
+        BigDecimal used = usageLogRepository.sumOperationalUsedByProductIdAndDateRange(productId, startDateStr, endDateStr);
+        if (used == null) used = BigDecimal.ZERO;
+
+        BigDecimal completedStock = stockOrderRepository.sumCompletedQuantityByProductIdAndDateRange(productId, startDate, endDate);
+        if (completedStock == null) completedStock = BigDecimal.ZERO;
+
+        BigDecimal initialStock = target.getInitialStock() != null ? target.getInitialStock() : BigDecimal.ZERO;
+
+        return new UsageBaseline(used, initialStock.add(completedStock).subtract(used));
     }
 }
