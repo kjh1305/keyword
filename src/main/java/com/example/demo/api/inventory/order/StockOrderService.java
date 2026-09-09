@@ -6,6 +6,9 @@ import com.example.demo.api.inventory.product.ProductRepository;
 import com.example.demo.api.inventory.stock.Inventory;
 import com.example.demo.api.inventory.stock.InventoryRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -17,6 +20,7 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.YearMonth;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.HashMap;
@@ -124,79 +128,8 @@ public class StockOrderService {
         order.setRemainingQuantity(quantityToAdd);
         order.setConsumed(false);
 
-        // 현재 OPEN 기간의 재고에 추가재고 반영
-        if (quantityToAdd != null && quantityToAdd.compareTo(BigDecimal.ZERO) > 0) {
-            Long productId = order.getProduct().getId();
-
-            // OPEN 기간 조회
-            com.example.demo.api.inventory.stock.ReportPeriod openPeriod = reportPeriodRepository.findOpenPeriod().orElse(null);
-
-            if (openPeriod != null) {
-                Inventory inventory = inventoryRepository.findByProductIdAndReportPeriodId(productId, openPeriod.getId())
-                        .orElseGet(() -> {
-                            // OPEN 기간의 기존 인벤토리에서 yearMonth 확인 (suffix 포함된 값 재사용)
-                            String yearMonthForPeriod = inventoryRepository.findByReportPeriodIdWithProduct(openPeriod.getId())
-                                    .stream().findFirst().map(Inventory::getYearMonth).orElse(null);
-
-                            if (yearMonthForPeriod == null) {
-                                // OPEN 기간에 인벤토리가 없으면 suffix 로직 적용
-                                String baseYearMonth = YearMonth.now().format(DateTimeFormatter.ofPattern("yyyy-MM"));
-                                yearMonthForPeriod = baseYearMonth;
-                                if (!inventoryRepository.findByYearMonth(baseYearMonth).isEmpty()) {
-                                    int suffix = 2;
-                                    while (!inventoryRepository.findByYearMonth(baseYearMonth + "_" + suffix).isEmpty()) {
-                                        suffix++;
-                                    }
-                                    yearMonthForPeriod = baseYearMonth + "_" + suffix;
-                                }
-                            }
-
-                            Inventory newInv = Inventory.builder()
-                                    .product(order.getProduct())
-                                    .yearMonth(yearMonthForPeriod)
-                                    .reportPeriod(openPeriod)
-                                    .initialStock(BigDecimal.ZERO)
-                                    .addedStock(BigDecimal.ZERO)
-                                    .usedQuantity(BigDecimal.ZERO)
-                                    .build();
-                            return inventoryRepository.save(newInv);
-                        });
-
-                BigDecimal currentAdded = inventory.getAddedStock() != null ? inventory.getAddedStock() : BigDecimal.ZERO;
-                inventory.setAddedStock(currentAdded.add(quantityToAdd));
-
-                BigDecimal remaining = inventory.getInitialStock()
-                        .add(inventory.getAddedStock())
-                        .subtract(inventory.getUsedQuantity());
-                inventory.setRemainingStock(remaining);
-
-                inventoryRepository.save(inventory);
-            } else {
-                // Fallback: OPEN 기간이 없으면 기존 방식 사용
-                String currentYearMonth = YearMonth.now().format(DateTimeFormatter.ofPattern("yyyy-MM"));
-                Inventory inventory = inventoryRepository.findByProductIdAndYearMonth(productId, currentYearMonth)
-                        .orElseGet(() -> {
-                            Inventory newInv = Inventory.builder()
-                                    .product(order.getProduct())
-                                    .yearMonth(currentYearMonth)
-                                    .initialStock(BigDecimal.ZERO)
-                                    .addedStock(BigDecimal.ZERO)
-                                    .usedQuantity(BigDecimal.ZERO)
-                                    .build();
-                            return inventoryRepository.save(newInv);
-                        });
-
-                BigDecimal currentAdded = inventory.getAddedStock() != null ? inventory.getAddedStock() : BigDecimal.ZERO;
-                inventory.setAddedStock(currentAdded.add(quantityToAdd));
-
-                BigDecimal remaining = inventory.getInitialStock()
-                        .add(inventory.getAddedStock())
-                        .subtract(inventory.getUsedQuantity());
-                inventory.setRemainingStock(remaining);
-
-                inventoryRepository.save(inventory);
-            }
-        }
+        // 입고 수량을 해당 시점 기간의 재고에 반영
+        applyAddedStockDelta(order.getProduct(), order.getReceivedDate(), quantityToAdd, true);
 
         StockOrder saved = stockOrderRepository.save(order);
         activityLogService.logUpdate("ORDER", saved.getId(), order.getProduct().getName(),
@@ -209,28 +142,82 @@ public class StockOrderService {
         StockOrder order = stockOrderRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("주문 정보를 찾을 수 없습니다: " + id));
 
-        if (dto.getProductId() != null && !dto.getProductId().equals(order.getProduct().getId())) {
+        boolean completed = "COMPLETED".equals(order.getStatus());
+        if (completed && !isAdmin()) {
+            throw new AccessDeniedException("입고완료된 주문은 관리자만 수정할 수 있습니다.");
+        }
+
+        Product oldProduct = order.getProduct();
+        BigDecimal oldQuantity = order.getQuantity();
+        List<String> changes = new ArrayList<>();
+        boolean productChanged = false;
+
+        if (dto.getProductId() != null && !dto.getProductId().equals(oldProduct.getId())) {
             Product product = productRepository.findById(dto.getProductId())
                     .orElseThrow(() -> new IllegalArgumentException("제품을 찾을 수 없습니다: " + dto.getProductId()));
+            changes.add("제품: " + oldProduct.getName() + " → " + product.getName());
             order.setProduct(product);
+            productChanged = true;
         }
 
         if (dto.getOrderQuantity() != null) {
             order.setOrderQuantity(dto.getOrderQuantity());
         }
         if (dto.getQuantity() != null) {
+            if (oldQuantity == null || oldQuantity.compareTo(dto.getQuantity()) != 0) {
+                changes.add("수량: " + (oldQuantity != null ? oldQuantity : "미지정") + " → " + dto.getQuantity());
+            }
             order.setQuantity(dto.getQuantity());
         }
         if (dto.getOrderDate() != null) {
+            if (!dto.getOrderDate().equals(order.getOrderDate())) {
+                changes.add("주문일: " + (order.getOrderDate() != null ? order.getOrderDate() : "미지정") + " → " + dto.getOrderDate());
+            }
             order.setOrderDate(dto.getOrderDate());
         }
         if (dto.getExpiryDate() != null) {
+            if (!dto.getExpiryDate().equals(order.getExpiryDate())) {
+                changes.add("유효기간: " + (order.getExpiryDate() != null ? order.getExpiryDate() : "미지정") + " → " + dto.getExpiryDate());
+            }
             order.setExpiryDate(dto.getExpiryDate());
         }
         order.setNote(dto.getNote());
 
+        // 입고완료 건은 재고 반영분과 FIFO 잔량까지 함께 조정
+        if (completed) {
+            LocalDate receivedDate = order.getReceivedDate();
+            BigDecimal newQuantity = order.getQuantity();
+
+            if (productChanged) {
+                // 제품이 바뀌면 이전 제품 반영분을 되돌리고 새 제품에 다시 반영
+                applyAddedStockDelta(oldProduct, receivedDate, nvl(oldQuantity).negate(), false);
+                applyAddedStockDelta(order.getProduct(), receivedDate, nvl(newQuantity), true);
+                if (newQuantity != null) {
+                    order.setRemainingQuantity(newQuantity);
+                    order.setConsumed(newQuantity.compareTo(BigDecimal.ZERO) <= 0);
+                }
+            } else {
+                BigDecimal delta = nvl(newQuantity).subtract(nvl(oldQuantity));
+                if (delta.compareTo(BigDecimal.ZERO) != 0) {
+                    applyAddedStockDelta(order.getProduct(), receivedDate, delta, true);
+
+                    // 이미 차감된 분은 유지한 채 변경분만 잔량에 반영
+                    // (잔량이 없는 레거시 데이터는 FIFO 대상이 아니므로 건드리지 않는다)
+                    if (order.getRemainingQuantity() != null) {
+                        BigDecimal newRemaining = order.getRemainingQuantity().add(delta);
+                        if (newRemaining.compareTo(BigDecimal.ZERO) < 0) {
+                            newRemaining = BigDecimal.ZERO;
+                        }
+                        order.setRemainingQuantity(newRemaining);
+                        order.setConsumed(newRemaining.compareTo(BigDecimal.ZERO) <= 0);
+                    }
+                }
+            }
+        }
+
         StockOrder saved = stockOrderRepository.save(order);
-        activityLogService.logUpdate("ORDER", saved.getId(), order.getProduct().getName(), null);
+        activityLogService.logUpdate("ORDER", saved.getId(), order.getProduct().getName(),
+                changes.isEmpty() ? null : String.join(", ", changes));
         return StockOrderDTO.fromEntity(saved);
     }
 
@@ -239,6 +226,12 @@ public class StockOrderService {
         StockOrder order = stockOrderRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("주문 정보를 찾을 수 없습니다: " + id));
         String productName = order.getProduct().getName();
+
+        // 입고완료 건은 재고에 반영해둔 수량을 되돌린 뒤 삭제
+        if ("COMPLETED".equals(order.getStatus())) {
+            applyAddedStockDelta(order.getProduct(), order.getReceivedDate(), nvl(order.getQuantity()).negate(), false);
+        }
+
         stockOrderRepository.deleteById(id);
         activityLogService.logDelete("ORDER", id, productName + " 주문");
     }
@@ -395,5 +388,85 @@ public class StockOrderService {
         }
 
         return totalDeducted;
+    }
+
+    /**
+     * 입고 수량 변경분을 해당 시점 기간의 재고(추가재고)에 반영한다.
+     * delta > 0 이면 증가, delta < 0 이면 감소.
+     *
+     * @param createIfMissing 대상 기간의 인벤토리가 없을 때 생성 여부 (되돌릴 때는 false)
+     */
+    private void applyAddedStockDelta(Product product, LocalDate targetDate, BigDecimal delta, boolean createIfMissing) {
+        if (delta == null || delta.compareTo(BigDecimal.ZERO) == 0) {
+            return;
+        }
+
+        LocalDate baseDate = targetDate != null ? targetDate : LocalDate.now();
+
+        // 입고일이 포함된 기간 우선, 없으면 OPEN 기간
+        com.example.demo.api.inventory.stock.ReportPeriod period = reportPeriodRepository.findPeriodsByDate(baseDate)
+                .stream().findFirst()
+                .orElseGet(() -> reportPeriodRepository.findOpenPeriod().orElse(null));
+
+        Inventory inventory = (period != null)
+                ? inventoryRepository.findByProductIdAndReportPeriodId(product.getId(), period.getId()).orElse(null)
+                : inventoryRepository.findByProductIdAndYearMonth(product.getId(), formatYearMonth(baseDate)).orElse(null);
+
+        if (inventory == null) {
+            if (!createIfMissing) {
+                return;
+            }
+            inventory = inventoryRepository.save(Inventory.builder()
+                    .product(product)
+                    .yearMonth(period != null ? resolveYearMonth(period, baseDate) : formatYearMonth(baseDate))
+                    .reportPeriod(period)
+                    .initialStock(BigDecimal.ZERO)
+                    .addedStock(BigDecimal.ZERO)
+                    .usedQuantity(BigDecimal.ZERO)
+                    .build());
+        }
+
+        inventory.setAddedStock(nvl(inventory.getAddedStock()).add(delta));
+        inventory.setRemainingStock(nvl(inventory.getInitialStock())
+                .add(nvl(inventory.getAddedStock()))
+                .subtract(nvl(inventory.getUsedQuantity())));
+
+        inventoryRepository.save(inventory);
+    }
+
+    /**
+     * 기간에 사용할 yearMonth 결정 (기존 인벤토리 값 재사용, 없으면 suffix 부여)
+     */
+    private String resolveYearMonth(com.example.demo.api.inventory.stock.ReportPeriod period, LocalDate baseDate) {
+        String existing = inventoryRepository.findByReportPeriodIdWithProduct(period.getId())
+                .stream().findFirst().map(Inventory::getYearMonth).orElse(null);
+        if (existing != null) {
+            return existing;
+        }
+
+        String baseYearMonth = formatYearMonth(baseDate);
+        if (inventoryRepository.findByYearMonth(baseYearMonth).isEmpty()) {
+            return baseYearMonth;
+        }
+
+        int suffix = 2;
+        while (!inventoryRepository.findByYearMonth(baseYearMonth + "_" + suffix).isEmpty()) {
+            suffix++;
+        }
+        return baseYearMonth + "_" + suffix;
+    }
+
+    private String formatYearMonth(LocalDate date) {
+        return YearMonth.from(date).format(DateTimeFormatter.ofPattern("yyyy-MM"));
+    }
+
+    private BigDecimal nvl(BigDecimal value) {
+        return value != null ? value : BigDecimal.ZERO;
+    }
+
+    private boolean isAdmin() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
     }
 }

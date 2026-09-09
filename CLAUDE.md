@@ -127,7 +127,7 @@ Product (1) ──── (N) Inventory ──── (N:1) ReportPeriod
 | 파일 | 역할 |
 |------|------|
 | `StockOrder.java` | 발주 엔티티 (PENDING → COMPLETED, FIFO용 remainingQuantity, consumed) |
-| `StockOrderService.java` | 발주 처리, 입고완료 시 OPEN 기간 인벤토리에 반영 |
+| `StockOrderService.java` | 발주 처리, 입고완료 시 입고일이 속한 기간 인벤토리에 반영, 입고완료 건 수정/삭제 시 재고 역산 |
 | `StockOrderRepository.java` | 날짜 범위 기반 주문수량/입고수량 합계 쿼리 |
 
 #### excel/ 디렉토리
@@ -154,6 +154,19 @@ Product (1) ──── (N) Inventory ──── (N:1) ReportPeriod
 - **차감(DEDUCT)**: 유효기간 빠른 순으로 StockOrder.remainingQuantity 감소, 0이면 consumed=true
 - **복원(RESTORE)**: 유효기간 늦은 순으로 복구 (역FIFO)
 - 차감/복원 시 UsageLog에 기록, Inventory.usedQuantity(보고용)는 변경하지 않음
+
+### 입고완료 건 수정/삭제
+
+입고완료(COMPLETED) 주문은 이미 재고에 반영된 상태이므로, 수정·삭제 시 반영분을 함께 조정한다.
+
+- **수정**: `PUT /api/inventory/orders/{id}` — 화면에서는 ADMIN에게만 수정 버튼 노출, 서버도 `AccessDeniedException`으로 차단
+  - 수량 변경분(delta)을 **입고일이 속한 기간**의 `Inventory.addedStock`/`remainingStock`에 반영
+  - `StockOrder.remainingQuantity`(FIFO 잔량)에도 delta 반영 — 이미 차감된 분은 유지, 0 이하면 `consumed=true`
+  - 잔량이 `null`인 레거시 데이터(수량 미상)는 FIFO 대상이 아니므로 건드리지 않음
+  - 제품 변경 시에는 이전 제품 반영분을 전액 되돌리고 새 제품에 다시 반영
+  - 활동 로그에 `수량: 100 → 10` 형태로 변경 전/후 기록
+- **삭제**: 입고완료 건이면 반영분을 되돌린 뒤 삭제 (권한 제한 없음 — PENDING과 동일)
+- 대상 기간 결정은 `applyAddedStockDelta()` — `ReportPeriodRepository.findPeriodsByDate()`로 입고일 포함 기간을 찾고, 없으면 OPEN 기간, 그것도 없으면 yearMonth 폴백
 
 ### 엑셀 다운로드 종류
 
@@ -205,6 +218,7 @@ Product (1) ──── (N) Inventory ──── (N:1) ReportPeriod
 - `Hibernate ddl-auto=update` 사용 — 엔티티 변경 시 자동 스키마 반영
 - `@PostConstruct` + `@Transactional` 조합은 self-invocation 문제 발생 → `TransactionTemplate` 사용
 - 엑셀 export 메서드는 기간 기반(`ByPeriod`)과 월 기반(레거시) 두 버전 공존
+- 화면·엑셀·기간 이월값은 모두 `stock_order` 합계 기준 — `Inventory.addedStock`은 표시 계산에 쓰이지 않음(정합성 목적으로만 갱신)
 
 ## 주요 의존성
 

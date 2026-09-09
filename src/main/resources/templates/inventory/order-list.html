@@ -150,7 +150,16 @@
                                     </button>
                                     <button class="btn btn-sm btn-outline-primary me-1 edit-btn"
                                             th:if="${order.status == null or order.status == 'PENDING'}"
-                                            th:data-id="${order.id}">
+                                            th:data-id="${order.id}"
+                                            data-status="PENDING">
+                                        <i class="bi bi-pencil"></i>
+                                    </button>
+                                    <button class="btn btn-sm btn-outline-warning me-1 edit-btn"
+                                            th:if="${order.status == 'COMPLETED'}"
+                                            sec:authorize="hasRole('ADMIN')"
+                                            th:data-id="${order.id}"
+                                            data-status="COMPLETED"
+                                            title="입고완료 건 수정 (관리자)">
                                         <i class="bi bi-pencil"></i>
                                     </button>
                                     <button class="btn btn-sm btn-outline-danger delete-btn"
@@ -199,6 +208,11 @@
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
+                    <div class="alert alert-warning py-2 d-none" id="completedEditAlert">
+                        <i class="bi bi-exclamation-triangle-fill me-1"></i>
+                        <strong>입고완료</strong> 건입니다. 수량을 바꾸면 입고일이 속한 기간의 재고와
+                        유효기간별 남은수량(FIFO)이 함께 조정됩니다.
+                    </div>
                     <form id="orderForm">
                         <input type="hidden" id="orderId">
                         <div class="mb-3">
@@ -256,6 +270,7 @@
         });
 
         let isEditMode = false;
+        let editStatus = null;
         let allProductOptions = [];
 
         // 페이지 로드 시 제품 목록 저장
@@ -317,7 +332,9 @@
 
         function openCreateModal() {
             isEditMode = false;
+            editStatus = null;
             document.getElementById('modalTitle').textContent = '주문 등록';
+            document.getElementById('completedEditAlert').classList.add('d-none');
             document.getElementById('orderForm').reset();
             document.getElementById('orderId').value = '';
             // 오늘 날짜를 기본값으로 설정
@@ -328,9 +345,13 @@
             filterProducts();
         }
 
-        function openEditModal(id) {
+        function openEditModal(id, status) {
             isEditMode = true;
-            document.getElementById('modalTitle').textContent = '주문 수정';
+            editStatus = status || null;
+            document.getElementById('modalTitle').textContent =
+                editStatus === 'COMPLETED' ? '주문 수정 (입고완료)' : '주문 수정';
+            document.getElementById('completedEditAlert')
+                .classList.toggle('d-none', editStatus !== 'COMPLETED');
 
             fetch('/api/inventory/orders/' + id)
                 .then(response => response.json())
@@ -375,6 +396,12 @@
                 note: document.getElementById('orderNote').value || null
             };
 
+            if (isEditMode && editStatus === 'COMPLETED') {
+                if (!confirm('입고완료된 주문을 수정합니다.\n\n수량 변경분만큼 재고와 유효기간별 남은수량이 함께 조정됩니다.\n계속하시겠습니까?')) {
+                    return;
+                }
+            }
+
             const url = isEditMode
                 ? '/api/inventory/orders/' + document.getElementById('orderId').value
                 : '/api/inventory/orders';
@@ -396,8 +423,16 @@
                 location.reload();
             })
             .catch(error => {
-                alert('저장 실패: ' + error.message);
+                alert('저장 실패: ' + parseErrorMessage(error.message));
             });
+        }
+
+        function parseErrorMessage(text) {
+            try {
+                return JSON.parse(text).message || text;
+            } catch (e) {
+                return text;
+            }
         }
 
         // 입고완료 버튼 이벤트
@@ -440,8 +475,7 @@
         // 수정 버튼 이벤트
         document.querySelectorAll('.edit-btn').forEach(btn => {
             btn.addEventListener('click', function() {
-                const id = this.dataset.id;
-                openEditModal(id);
+                openEditModal(this.dataset.id, this.dataset.status);
             });
         });
 
