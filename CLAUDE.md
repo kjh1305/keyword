@@ -166,7 +166,7 @@ Product (1) ──── (N) Inventory ──── (N:1) ReportPeriod
   - 잔량이 `null`인 레거시 데이터(수량 미상)는 FIFO 대상이 아니므로 건드리지 않음
   - 제품 변경 시에는 이전 제품 반영분을 전액 되돌리고 새 제품에 다시 반영
   - 활동 로그에 `수량: 100 → 10` 형태로 변경 전/후 기록
-- **삭제**: 입고완료 건이면 반영분을 되돌린 뒤 삭제 (권한 제한 없음 — PENDING과 동일)
+- **삭제**: 입고완료 건이면 반영분을 되돌린 뒤 삭제 — 수정과 동일하게 ADMIN만 가능(버튼 노출 제한 + 서버 `AccessDeniedException`). PENDING 건은 권한 제한 없음
 - 대상 기간 결정은 `applyAddedStockDelta()` — `ReportPeriodRepository.findPeriodsByDate()`로 입고일 포함 기간을 찾고, 없으면 OPEN 기간, 그것도 없으면 yearMonth 폴백
 
 ### 엑셀 다운로드 종류

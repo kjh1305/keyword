@@ -225,10 +225,15 @@ public class StockOrderService {
     public void deleteOrder(Long id) {
         StockOrder order = stockOrderRepository.findById(id)
                 .orElseThrow(() -> new IllegalArgumentException("주문 정보를 찾을 수 없습니다: " + id));
+        boolean completed = "COMPLETED".equals(order.getStatus());
+        if (completed && !isAdmin()) {
+            throw new AccessDeniedException("입고완료된 주문은 관리자만 삭제할 수 있습니다.");
+        }
+
         String productName = order.getProduct().getName();
 
         // 입고완료 건은 재고에 반영해둔 수량을 되돌린 뒤 삭제
-        if ("COMPLETED".equals(order.getStatus())) {
+        if (completed) {
             applyAddedStockDelta(order.getProduct(), order.getReceivedDate(), nvl(order.getQuantity()).negate(), false);
         }
 
