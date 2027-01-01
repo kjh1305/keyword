@@ -103,11 +103,15 @@
         <div class="top-bar">
             <h1 class="page-title">재고 현황</h1>
             <div class="d-flex gap-2">
-                <button class="btn btn-outline-secondary" onclick="confirmPeriod()">
+                <button class="btn btn-outline-secondary" onclick="confirmPeriod()" sec:authorize="hasRole('ADMIN')">
                     <i class="bi bi-check-circle me-1"></i>최종보고완료
                 </button>
-                <button class="btn btn-outline-warning" onclick="openMergePeriodModal()" sec:authorize="hasRole('ADMIN')">
-                    <i class="bi bi-calendar-range me-1"></i>기간 조정
+                <button class="btn btn-outline-danger" onclick="cancelConfirm()" sec:authorize="hasRole('ADMIN')"
+                        th:if="${#lists.size(periods) > 1}">
+                    <i class="bi bi-arrow-counterclockwise me-1"></i>마감 취소
+                </button>
+                <button class="btn btn-outline-warning" onclick="openLastDateModal()" th:if="${#lists.size(periods) > 1}" sec:authorize="hasRole('ADMIN')">
+                    <i class="bi bi-calendar-range me-1"></i>마감일 변경
                 </button>
                 <div class="btn-group">
                     <button class="btn btn-success" onclick="exportAllExcel()">
@@ -144,7 +148,10 @@
                                         th:value="${p.id}"
                                         th:text="${p.displayLabel}"
                                         th:selected="${p.id == selectedPeriodId}"
-                                        th:data-name="${p.name}"></option>
+                                        th:data-name="${p.name}"
+                                        th:data-start="${p.startDateStr}"
+                                        th:data-end="${p.endDateStr}"
+                                        th:data-status="${p.status}"></option>
                             </select>
                             <button type="button" class="btn btn-outline-secondary btn-sm" onclick="openRenamePeriodModal()" title="기간 이름 변경" sec:authorize="hasRole('ADMIN')">
                                 <i class="bi bi-pencil"></i>
@@ -437,49 +444,35 @@
         </div>
     </div>
 
-    <!-- Merge Period Modal -->
-    <div class="modal fade" id="mergePeriodModal" tabindex="-1">
+    <!-- Last Date Modal -->
+    <div class="modal fade" id="lastDateModal" tabindex="-1">
         <div class="modal-dialog">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h5 class="modal-title">기간 날짜 조정 (병합)</h5>
+                    <h5 class="modal-title">마감일 변경</h5>
                     <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
                 </div>
                 <div class="modal-body">
+                    <p class="text-muted">마감 날짜를 잘못 입력했을 때 고치는 기능입니다.</p>
                     <div class="mb-3">
-                        <label class="form-label">기준 기간 (endDate를 변경할 기간)</label>
-                        <select class="form-select" id="mergeKeepPeriod">
-                            <option th:each="p : ${periods}" th:value="${p.id}"
-                                    th:text="${p.name + ' (' + p.startDateStr + ' ~ ' + (p.endDateStr ?: '진행중') + ')'}"></option>
+                        <label class="form-label">어느 기간을 고칠까요?</label>
+                        <select class="form-select" id="lastDatePeriod" onchange="onLastDatePeriodChange()">
+                            <option th:each="p : ${periods}" th:if="${p.status == 'CONFIRMED'}"
+                                    th:value="${p.id}" th:text="${p.displayLabel}"></option>
                         </select>
                     </div>
                     <div class="mb-3">
-                        <label class="form-label">새 종료일</label>
-                        <input type="date" class="form-control" id="mergeNewEndDate">
+                        <label class="form-label">마지막 날 (이 날까지 포함)</label>
+                        <input type="date" class="form-control" id="lastDateInput" oninput="updateLastDatePreview()">
                     </div>
-                    <div class="mb-3">
-                        <label class="form-label">삭제할 기간 (불필요한 중간 기간)</label>
-                        <select class="form-select" id="mergeDeletePeriod">
-                            <option value="">(삭제할 기간 없음)</option>
-                            <option th:each="p : ${periods}" th:value="${p.id}"
-                                    th:text="${p.name + ' (' + p.startDateStr + ' ~ ' + (p.endDateStr ?: '진행중') + ')'}"></option>
-                        </select>
-                    </div>
-                    <div class="mb-3">
-                        <label class="form-label">다음 기간 (startDate 자동 조정 + 이월값 재계산)</label>
-                        <select class="form-select" id="mergeNextPeriod">
-                            <option th:each="p : ${periods}" th:value="${p.id}"
-                                    th:text="${p.name + ' (' + p.startDateStr + ' ~ ' + (p.endDateStr ?: '진행중') + ')'}"></option>
-                        </select>
-                    </div>
-                    <div class="alert alert-warning mb-0">
-                        <i class="bi bi-exclamation-triangle me-1"></i>
-                        삭제할 기간의 재고 데이터가 삭제되고, 다음 기간의 이월값이 재계산됩니다.
+                    <div class="alert alert-info mb-0">
+                        <div class="fw-bold mb-1">이렇게 바뀝니다</div>
+                        <div id="lastDatePreview" style="white-space: pre-line;"></div>
                     </div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">취소</button>
-                    <button type="button" class="btn btn-danger" onclick="mergePeriods()">실행</button>
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">닫기</button>
+                    <button type="button" class="btn btn-primary" id="lastDateSaveBtn" onclick="saveLastDate()">저장</button>
                 </div>
             </div>
         </div>
@@ -919,49 +912,103 @@
             .catch(err => alert('오류: ' + err.message));
         }
 
-        // 기간 날짜 조정 (병합)
-        function openMergePeriodModal() {
-            new bootstrap.Modal(document.getElementById('mergePeriodModal')).show();
+        // 로컬(한국) 날짜를 YYYY-MM-DD로 변환 (toISOString은 UTC라 오전에 전날로 나옴)
+        function formatLocalDate(d) {
+            return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
         }
 
-        function mergePeriods() {
-            const keepId = document.getElementById('mergeKeepPeriod').value;
-            const deleteId = document.getElementById('mergeDeletePeriod').value;
-            const nextId = document.getElementById('mergeNextPeriod').value;
-            const newEndDate = document.getElementById('mergeNewEndDate').value;
-
-            if (!keepId || !nextId || !newEndDate) {
-                alert('기준 기간, 다음 기간, 새 종료일을 모두 입력하세요.');
-                return;
-            }
-            if (keepId === nextId || keepId === deleteId || (deleteId && deleteId === nextId)) {
-                alert('각 기간은 서로 다른 기간이어야 합니다.');
-                return;
-            }
-            if (!confirm('기간을 조정하고 이월값을 재계산합니다. 계속하시겠습니까?')) return;
-
-            const params = new URLSearchParams({
-                periodToKeepId: keepId,
-                periodToDeleteId: deleteId || '0',
-                nextPeriodId: nextId,
-                newEndDate: newEndDate
-            });
-
-            fetch('/api/inventory/stocks/periods/merge?' + params, {
-                method: 'POST'
-            })
-            .then(res => {
-                if (!res.ok) return res.json().then(err => { throw new Error(err.message || '실패'); });
-                return res.json();
-            })
-            .then(data => {
-                alert(data.message);
-                location.reload();
-            })
-            .catch(err => alert('오류: ' + err.message));
+        // 기간 목록 (최신순)
+        function getPeriodList() {
+            return Array.from(document.getElementById('periodSelect').options).map(o => ({
+                id: o.value, name: o.dataset.name, start: o.dataset.start, end: o.dataset.end, status: o.dataset.status
+            }));
         }
 
-        // 기간 확정 (최종보고일 입력 → CONFIRMED + 새 OPEN 기간 생성)
+        function postPeriodAction(url) {
+            return fetch(url, { method: 'POST' })
+                .then(res => res.json().then(data => {
+                    if (!res.ok) throw new Error(data.message || '실패');
+                    alert(data.message);
+                    location.href = '/inventory/stocks';
+                }))
+                .catch(err => alert('오류: ' + err.message));
+        }
+
+        // 마감일 변경
+        function openLastDateModal() {
+            const select = document.getElementById('lastDatePeriod');
+            // 보고 있는 기간이 마감된 기간이면 그 기간을, 아니면 가장 최근 마감을 선택
+            const viewing = Array.from(select.options).findIndex(o => o.value === String(selectedPeriodId));
+            select.selectedIndex = viewing >= 0 ? viewing : 0;
+            onLastDatePeriodChange();
+            new bootstrap.Modal(document.getElementById('lastDateModal')).show();
+        }
+
+        function getLastDateTarget() {
+            const list = getPeriodList();
+            const idx = list.findIndex(p => p.id === document.getElementById('lastDatePeriod').value);
+            return { period: list[idx], next: list[idx - 1] };
+        }
+
+        function onLastDatePeriodChange() {
+            const { period } = getLastDateTarget();
+            document.getElementById('lastDateInput').value = period ? period.end : '';
+            updateLastDatePreview();
+        }
+
+        function updateLastDatePreview() {
+            const { period, next } = getLastDateTarget();
+            const lastDate = document.getElementById('lastDateInput').value;
+            const preview = document.getElementById('lastDatePreview');
+            const saveBtn = document.getElementById('lastDateSaveBtn');
+
+            let error = '';
+            if (!period || !next) error = '변경할 수 있는 기간이 없습니다.';
+            else if (!lastDate) error = '마지막 날을 선택하세요.';
+            else if (lastDate < period.start) error = '기간 시작일(' + period.start + ')보다 빠를 수 없습니다.';
+            else if (lastDate > formatLocalDate(new Date())) error = '오늘 이후 날짜는 선택할 수 없습니다.';
+            else if (next.status !== 'OPEN' && lastDate >= next.end) error = '다음 기간의 마지막 날(' + next.end + ')보다 빨라야 합니다.';
+            else if (lastDate === period.end) error = '현재 마감일과 같습니다. 새 날짜를 선택하세요.';
+
+            saveBtn.disabled = !!error;
+            if (error) {
+                preview.textContent = error;
+                return;
+            }
+            const [y, m, d] = lastDate.split('-').map(Number);
+            const nextStart = formatLocalDate(new Date(y, m - 1, d + 1));
+            preview.textContent = period.name + ': ' + period.start + ' ~ ' + lastDate +
+                '\n' + next.name + ': ' + nextStart + ' ~ ' + next.end +
+                '\n\n' + next.name + ' 월초재고도 자동으로 맞춰집니다.';
+        }
+
+        function saveLastDate() {
+            const { period } = getLastDateTarget();
+            const lastDate = document.getElementById('lastDateInput').value;
+            postPeriodAction('/api/inventory/stocks/periods/' + period.id + '/last-date?lastDate=' + lastDate);
+        }
+
+        // 마감 취소 (진행중 기간 삭제 → 직전 기간을 다시 진행중으로)
+        function cancelConfirm() {
+            const list = getPeriodList();
+            const idx = list.findIndex(p => p.status === 'OPEN');
+            const open = list[idx];
+            const previous = list[idx + 1];
+            if (!open || !previous) {
+                alert('취소할 마감이 없습니다.');
+                return;
+            }
+            if (!confirm("'" + previous.name + "' 마감을 취소하시겠습니까?\n\n" +
+                "- '" + previous.name + "' 기간이 다시 진행중이 됩니다.\n" +
+                "- '" + open.name + "' 기간은 삭제됩니다.\n" +
+                "- 사용량과 입고 기록은 지워지지 않습니다.\n\n" +
+                "※ '" + open.name + "'에서 직접 수정한 월초재고와 비고는 사라집니다.")) {
+                return;
+            }
+            postPeriodAction('/api/inventory/stocks/periods/' + open.id + '/cancel-confirm');
+        }
+
+        // 기간 확정 (마지막 날 입력 → CONFIRMED + 새 OPEN 기간 생성)
         function confirmPeriod() {
             if (!selectedPeriodId) {
                 alert('기간을 선택해주세요.');
@@ -977,39 +1024,29 @@
                 return;
             }
 
-            const today = new Date().toISOString().split('T')[0];
-            const reportDate = prompt('최종보고일을 입력하세요 (YYYY-MM-DD):\n\n이 날짜가 다음 기간의 시작일이 됩니다.\n(보고일 당일은 다음 기간에 포함)', today);
-            if (!reportDate) return;
+            const today = formatLocalDate(new Date());
+            const input = prompt('이번 기간의 마지막 날을 입력하세요 (YYYY-MM-DD):\n\n입력한 날까지 이번 기간에 포함되고,\n다음 기간은 그 다음날부터 시작됩니다.', today);
+            if (!input) return;
+            const lastDate = input.trim();
 
             // 날짜 형식 검증
-            if (!/^\d{4}-\d{2}-\d{2}$/.test(reportDate)) {
-                alert('올바른 날짜 형식을 입력해주세요. (예: 2026-02-20)');
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(lastDate)) {
+                alert('올바른 날짜 형식을 입력해주세요. (예: 2027-01-31)');
+                return;
+            }
+            if (lastDate > today) {
+                alert('오늘 이후 날짜로는 마감할 수 없습니다.');
                 return;
             }
 
-            const nextPeriodName = prompt('새 기간의 이름을 입력하세요:', '');
-            if (nextPeriodName === null) return;
-            if (!nextPeriodName.trim()) {
-                alert('기간 이름을 입력해주세요.');
+            const todayWarning = lastDate === today
+                ? '\n\n※ 오늘 사용량·입고를 모두 입력한 뒤 진행하세요.\n마감 후 입력한 오늘 수량은 다음 기간 월초재고에 반영되지 않습니다.'
+                : '';
+            if (!confirm('기간을 확정하시겠습니까?\n\n마지막 날: ' + lastDate + ' (당일 포함)\n새 기간 이름은 자동으로 정해집니다.\n\n현재 기간의 남은재고가 새 기간의 월초재고로 이월됩니다.' + todayWarning)) {
                 return;
             }
 
-            if (!confirm('기간을 확정하시겠습니까?\n\n최종보고일: ' + reportDate + '\n새 기간: ' + nextPeriodName + '\n\n현재 기간의 남은재고가 새 기간의 월초재고로 이월됩니다.')) {
-                return;
-            }
-
-            fetch('/api/inventory/stocks/confirm-period?periodId=' + selectedPeriodId + '&reportDate=' + reportDate + '&nextPeriodName=' + encodeURIComponent(nextPeriodName), {
-                method: 'POST'
-            })
-            .then(response => response.json())
-            .then(data => {
-                alert(data.message);
-                location.reload();
-            })
-            .catch(error => {
-                alert('기간 확정에 실패했습니다.');
-                console.error(error);
-            });
+            postPeriodAction('/api/inventory/stocks/confirm-period?periodId=' + selectedPeriodId + '&lastDate=' + lastDate);
         }
 
         // Deduct stock (FIFO 차감)

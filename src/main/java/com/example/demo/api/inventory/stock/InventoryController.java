@@ -119,11 +119,10 @@ public class InventoryController {
 
     @PostMapping("/api/inventory/stocks/confirm-period")
     @ResponseBody
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Map<String, String>> confirmPeriod(@RequestParam Long periodId,
-                                                               @RequestParam String reportDate,
-                                                               @RequestParam String nextPeriodName) {
-        LocalDate date = LocalDate.parse(reportDate);
-        inventoryService.confirmPeriodAndCreateNext(periodId, date, nextPeriodName);
+                                                               @RequestParam String lastDate) {
+        String nextPeriodName = inventoryService.confirmPeriodAndCreateNext(periodId, LocalDate.parse(lastDate));
         return ResponseEntity.ok(Map.of("message", "기간이 확정되었습니다. 새 기간 '" + nextPeriodName + "'이 생성되었습니다."));
     }
 
@@ -136,17 +135,21 @@ public class InventoryController {
         return ResponseEntity.ok(Map.of("message", "기간 이름이 변경되었습니다."));
     }
 
-    @PostMapping("/api/inventory/stocks/periods/merge")
+    @PostMapping("/api/inventory/stocks/periods/{periodId}/cancel-confirm")
     @ResponseBody
     @PreAuthorize("hasRole('ADMIN')")
-    public ResponseEntity<Map<String, String>> mergePeriods(@RequestParam Long periodToKeepId,
-                                                             @RequestParam(required = false, defaultValue = "0") Long periodToDeleteId,
-                                                             @RequestParam Long nextPeriodId,
-                                                             @RequestParam String newEndDate) {
-        LocalDate endDate = LocalDate.parse(newEndDate);
-        Long deleteId = (periodToDeleteId != null && periodToDeleteId > 0) ? periodToDeleteId : null;
-        inventoryService.mergePeriodAndRecalculate(periodToKeepId, deleteId, nextPeriodId, endDate);
-        return ResponseEntity.ok(Map.of("message", "기간이 조정되고 이월값이 재계산되었습니다."));
+    public ResponseEntity<Map<String, String>> cancelConfirm(@PathVariable Long periodId) {
+        String reopenedName = inventoryService.cancelLastConfirm(periodId);
+        return ResponseEntity.ok(Map.of("message", "마감이 취소되었습니다. '" + reopenedName + "' 기간이 다시 진행중입니다."));
+    }
+
+    @PostMapping("/api/inventory/stocks/periods/{periodId}/last-date")
+    @ResponseBody
+    @PreAuthorize("hasRole('ADMIN')")
+    public ResponseEntity<Map<String, String>> changeLastDate(@PathVariable Long periodId,
+                                                               @RequestParam String lastDate) {
+        inventoryService.changePeriodLastDate(periodId, LocalDate.parse(lastDate));
+        return ResponseEntity.ok(Map.of("message", "마감일이 변경되었습니다."));
     }
 
     @GetMapping("/api/inventory/stocks/periods")

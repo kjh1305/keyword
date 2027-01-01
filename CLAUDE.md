@@ -81,20 +81,22 @@ src/main/resources/templates/inventory/
 
 #### 기간 전환 흐름 (최종보고완료 버튼)
 ```
-1. 사용자가 최종보고일 입력 (예: 2026-02-26)
+1. 사용자가 이번 기간의 마지막 날 입력 (예: 2026-02-25)
 2. 현재 OPEN 기간 확정:
-   - endDate = 보고일 - 1 (2026-02-25)
+   - endDate = 마지막 날 (2026-02-25)
    - status = CONFIRMED
 3. 새 OPEN 기간 생성:
-   - startDate = 보고일 (2026-02-26)
-   - name = 사용자 입력 (예: "3월 1차")
+   - startDate = 마지막 날 + 1 (2026-02-26)
+   - name = 자동 생성 (예: "2026-03")
 4. 이전 기간의 남은재고 → 새 기간의 월초재고로 이월
 ```
 
 #### 핵심 규칙
-- 최종보고일 당일은 **다음 기간**에 포함
-- 기간 이름은 자유 형식 (예: "2026-03", "3월 1차", "2026-02 추가보고")
+- 입력한 마지막 날 당일은 **이번 기간**에 포함
+- 기간 이름은 `yyyy-MM`으로 자동 생성 (`generatePeriodName()`: 시작일+15일이 속한 달, 중복이면 "2026-03 2차"). 필요 시 ADMIN이 이름 변경 가능
 - 기간 생성은 수동(최종보고완료 버튼)으로만 가능 (자동 스케줄러 없음)
+- **마감 취소** (`cancelLastConfirm()`, ADMIN): 가장 최근 마감만 가능. OPEN 기간과 그 재고를 삭제하고 직전 기간을 OPEN으로 복원. 사용량/입고는 날짜 기준이라 유지됨
+- **마감일 변경** (`changePeriodLastDate()`, ADMIN): 마감된 기간의 endDate와 다음 기간 startDate를 함께 변경하고, 옮겨간 날짜의 입고-사용량만큼 다음 기간 initialStock을 가감
 
 ### 엔티티 관계
 
@@ -196,14 +198,16 @@ Product (1) ──── (N) Inventory ──── (N:1) ReportPeriod
 - **주문수량 컬럼**: 주문(파란배지) + 입고(초록텍스트) / 대기(노란텍스트) 2단 표시
 - **사용량**: 운영 사용량 (UsageLog 합계)
 - **남은재고**: 월초재고 - 사용량
-- **최종보고완료 버튼**: ADMIN 권한만 표시, 최종보고일+새기간명 입력
+- **최종보고완료 버튼**: ADMIN 권한만 표시, 이번 기간의 마지막 날 입력 (새 기간명은 자동)
 
 ### API 엔드포인트
 
 | Method | URL | 설명 |
 |--------|-----|------|
 | GET | `/inventory/stocks?periodId=` | 재고 현황 (화면) |
-| POST | `/api/inventory/stocks/confirm-period` | 기간 확정 |
+| POST | `/api/inventory/stocks/confirm-period` | 기간 확정 (ADMIN) |
+| POST | `/api/inventory/stocks/periods/{id}/cancel-confirm` | 마감 취소 (ADMIN, id는 OPEN 기간) |
+| POST | `/api/inventory/stocks/periods/{id}/last-date?lastDate=` | 마감일 변경 (ADMIN) |
 | GET | `/api/inventory/stocks/periods` | 기간 목록 |
 | GET | `/api/inventory/export/excel?periodId=` | 엑셀 다운로드 |
 | GET | `/api/inventory/export/weekly-report?periodId=` | 당일보고 다운로드 |

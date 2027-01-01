@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 @Service
@@ -262,66 +263,99 @@ public class InventoryService {
         return ReportPeriodDTO.fromEntity(period);
     }
 
+    /**
+     * 마감된 기간의 마지막 날 변경. 다음 기간의 시작일과 이월값도 함께 맞춘다.
+     * 이월값은 옮겨간 날짜의 입고/사용량만큼만 가감하므로 직접 수정한 월초재고가 유지된다.
+     */
     @Transactional
-    public void mergePeriodAndRecalculate(Long periodToKeepId, Long periodToDeleteId, Long nextPeriodId,
-                                           LocalDate newEndDate) {
-        ReportPeriod periodToKeep = reportPeriodRepository.findById(periodToKeepId)
-                .orElseThrow(() -> new IllegalArgumentException("기간을 찾을 수 없습니다: " + periodToKeepId));
-        ReportPeriod nextPeriod = reportPeriodRepository.findById(nextPeriodId)
-                .orElseThrow(() -> new IllegalArgumentException("다음 기간을 찾을 수 없습니다: " + nextPeriodId));
+    public void changePeriodLastDate(Long periodId, LocalDate lastDate) {
+        ReportPeriod period = reportPeriodRepository.findById(periodId)
+                .orElseThrow(() -> new IllegalArgumentException("기간을 찾을 수 없습니다: " + periodId));
+        if (!"CONFIRMED".equals(period.getStatus())) {
+            throw new IllegalArgumentException("마감된 기간만 마감일을 변경할 수 있습니다.");
+        }
+        // 시작일 내림차순이므로 마지막으로 남는 것이 바로 다음 기간
+        ReportPeriod nextPeriod = reportPeriodRepository.findAllByOrderByStartDateDesc().stream()
+                .filter(p -> p.getStartDate().isAfter(period.getStartDate()))
+                .reduce((first, second) -> second)
+                .orElseThrow(() -> new IllegalArgumentException("다음 기간이 없어 마감일을 변경할 수 없습니다."));
 
-        // 1. 기준 기간의 endDate 변경
-        periodToKeep.setEndDate(newEndDate);
-        reportPeriodRepository.save(periodToKeep);
-
-        // 2. 다음 기간의 startDate 변경 (endDate 다음날)
-        LocalDate newStartDate = newEndDate.plusDays(1);
-        nextPeriod.setStartDate(newStartDate);
-        reportPeriodRepository.save(nextPeriod);
-
-        // 3. 삭제할 기간이 있으면 인벤토리 + 기간 삭제
-        if (periodToDeleteId != null) {
-            inventoryRepository.deleteByReportPeriodId(periodToDeleteId);
-            reportPeriodRepository.deleteById(periodToDeleteId);
+        if (lastDate.isBefore(period.getStartDate())) {
+            throw new IllegalArgumentException("마감일은 기간 시작일(" + period.getStartDate() + ") 이후여야 합니다.");
+        }
+        if (nextPeriod.getEndDate() != null && !lastDate.isBefore(nextPeriod.getEndDate())) {
+            throw new IllegalArgumentException("마감일은 다음 기간의 마감일(" + nextPeriod.getEndDate() + ")보다 빨라야 합니다.");
         }
 
-        // 4. 다음 기간의 initialStock 재계산
-        LocalDate prevStartDate = periodToKeep.getStartDate();
-        LocalDate prevEndDate = newEndDate;
-        String prevStartDateStr = prevStartDate.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
-        String prevEndDateStr = prevEndDate.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
-
-        List<Inventory> nextInventories = inventoryRepository.findByReportPeriodIdWithProduct(nextPeriodId);
-        List<Inventory> prevInventories = inventoryRepository.findByReportPeriodIdWithProduct(periodToKeepId);
-
-        // 이전 기간 제품별 데이터 맵 생성
-        Map<Long, Inventory> prevInvMap = new HashMap<>();
-        for (Inventory inv : prevInventories) {
-            prevInvMap.put(inv.getProduct().getId(), inv);
-        }
-
-        for (Inventory nextInv : nextInventories) {
+        LocalDate startDate = period.getStartDate();
+        LocalDate oldLastDate = period.getEndDate();
+        for (Inventory nextInv : inventoryRepository.findByReportPeriodIdWithProduct(nextPeriod.getId())) {
             Long productId = nextInv.getProduct().getId();
-            Inventory prevInv = prevInvMap.get(productId);
-            if (prevInv == null) continue;
-
-            BigDecimal prevInitialStock = prevInv.getInitialStock() != null ? prevInv.getInitialStock() : BigDecimal.ZERO;
-
-            BigDecimal completedOrders = stockOrderRepository.sumCompletedQuantityByProductIdAndDateRange(
-                    productId, prevStartDate, prevEndDate);
-            if (completedOrders == null) completedOrders = BigDecimal.ZERO;
-
-            BigDecimal reportUsed = prevInv.getUsedQuantity() != null ? prevInv.getUsedQuantity() : BigDecimal.ZERO;
-
-            BigDecimal operationalUsed = usageLogRepository.sumOperationalUsedByProductIdAndDateRange(
-                    productId, prevStartDateStr, prevEndDateStr);
-            if (operationalUsed == null) operationalUsed = BigDecimal.ZERO;
-
-            BigDecimal newInitialStock = prevInitialStock.add(completedOrders).subtract(reportUsed).subtract(operationalUsed);
-
-            nextInv.setInitialStock(newInitialStock);
+            BigDecimal delta = netStockChange(productId, startDate, lastDate)
+                    .subtract(netStockChange(productId, startDate, oldLastDate));
+            BigDecimal initialStock = nextInv.getInitialStock() != null ? nextInv.getInitialStock() : BigDecimal.ZERO;
+            nextInv.setInitialStock(initialStock.add(delta));
             inventoryRepository.save(nextInv);
         }
+
+        period.setEndDate(lastDate);
+        reportPeriodRepository.save(period);
+        nextPeriod.setStartDate(lastDate.plusDays(1));
+        reportPeriodRepository.save(nextPeriod);
+
+        activityLogService.logUpdate("PERIOD", period.getId(), period.getName(),
+                "마감일: " + oldLastDate + " → " + lastDate);
+    }
+
+    /** 날짜 범위의 재고 증감 (입고완료 - 운영사용량) */
+    private BigDecimal netStockChange(Long productId, LocalDate startDate, LocalDate endDate) {
+        BigDecimal received = stockOrderRepository.sumCompletedQuantityByProductIdAndDateRange(productId, startDate, endDate);
+        BigDecimal used = usageLogRepository.sumOperationalUsedByProductIdAndDateRange(
+                productId, startDate.toString(), endDate.toString());
+        return (received != null ? received : BigDecimal.ZERO).subtract(used != null ? used : BigDecimal.ZERO);
+    }
+
+    /**
+     * 가장 최근 마감 취소: 진행중 기간을 삭제하고 직전 기간을 다시 진행중으로 되돌린다.
+     * 사용량/입고 기록은 날짜 기준이라 그대로 남아 되돌린 기간에 집계된다.
+     *
+     * @param openPeriodId 삭제할 진행중 기간 (중복 요청으로 두 번 취소되는 것을 막기 위해 명시적으로 받음)
+     * @return 다시 진행중이 된 기간 이름
+     */
+    @Transactional
+    public String cancelLastConfirm(Long openPeriodId) {
+        ReportPeriod openPeriod = reportPeriodRepository.findById(openPeriodId)
+                .orElseThrow(() -> new IllegalArgumentException("기간을 찾을 수 없습니다. 이미 취소되었는지 확인해주세요."));
+        if (!"OPEN".equals(openPeriod.getStatus())) {
+            throw new IllegalArgumentException("가장 최근 마감만 취소할 수 있습니다.");
+        }
+        ReportPeriod previous = reportPeriodRepository.findAllByOrderByStartDateDesc().stream()
+                .filter(p -> p.getStartDate().isBefore(openPeriod.getStartDate()))
+                .findFirst()
+                .orElseThrow(() -> new IllegalArgumentException("취소할 마감이 없습니다."));
+
+        // 새 기간에서 처음 등록된 제품의 재고는 삭제하지 않고 되돌린 기간으로 옮긴다
+        Set<Long> previousProductIds = inventoryRepository.findByReportPeriodIdWithProduct(previous.getId()).stream()
+                .map(inv -> inv.getProduct().getId())
+                .collect(Collectors.toSet());
+        for (Inventory inv : inventoryRepository.findByReportPeriodIdWithProduct(openPeriodId)) {
+            if (!previousProductIds.contains(inv.getProduct().getId())) {
+                inv.setReportPeriod(previous);
+                inventoryRepository.save(inv);
+            }
+        }
+        inventoryRepository.deleteByReportPeriodId(openPeriodId);
+        reportPeriodRepository.delete(openPeriod);
+
+        LocalDate canceledLastDate = previous.getEndDate();
+        previous.setEndDate(null);
+        previous.setStatus("OPEN");
+        previous.setConfirmedAt(null);
+        reportPeriodRepository.save(previous);
+
+        activityLogService.logUpdate("PERIOD", previous.getId(), previous.getName(),
+                "마감 취소 (마감일 " + canceledLastDate + ", 삭제된 기간: " + openPeriod.getName() + ")");
+        return previous.getName();
     }
 
     public Map<String, Object> getInventoryByPeriodPaged(Long periodId, String category, String keyword, String stockFilter, int page, int size) {
@@ -497,25 +531,37 @@ public class InventoryService {
         return result;
     }
 
+    /**
+     * 기간 확정 후 다음 기간 생성
+     *
+     * @param lastDate 이번 기간의 마지막 날 (당일 포함). 다음 기간은 그 다음날부터 시작
+     * @return 자동 생성된 다음 기간 이름
+     */
     @Transactional
-    public void confirmPeriodAndCreateNext(Long periodId, LocalDate reportDate, String nextPeriodName) {
+    public String confirmPeriodAndCreateNext(Long periodId, LocalDate lastDate) {
         ReportPeriod currentPeriod = reportPeriodRepository.findById(periodId)
                 .orElseThrow(() -> new IllegalArgumentException("기간을 찾을 수 없습니다: " + periodId));
 
         if (!"OPEN".equals(currentPeriod.getStatus())) {
             throw new IllegalArgumentException("이미 확정된 기간입니다.");
         }
+        if (lastDate.isBefore(currentPeriod.getStartDate())) {
+            throw new IllegalArgumentException("마지막 날은 기간 시작일(" + currentPeriod.getStartDate() + ") 이후여야 합니다.");
+        }
 
-        // 현재 기간 확정: endDate = reportDate - 1
-        currentPeriod.setEndDate(reportDate.minusDays(1));
+        LocalDate nextStartDate = lastDate.plusDays(1);
+        String nextPeriodName = generatePeriodName(nextStartDate);
+
+        // 현재 기간 확정: 마지막 날까지 포함
+        currentPeriod.setEndDate(lastDate);
         currentPeriod.setStatus("CONFIRMED");
         currentPeriod.setConfirmedAt(java.time.LocalDateTime.now());
         reportPeriodRepository.save(currentPeriod);
 
-        // 새 기간 생성: startDate = reportDate
+        // 새 기간 생성: 마지막 날의 다음날부터
         ReportPeriod nextPeriod = ReportPeriod.builder()
                 .name(nextPeriodName)
-                .startDate(reportDate)
+                .startDate(nextStartDate)
                 .endDate(null)
                 .status("OPEN")
                 .build();
@@ -523,12 +569,12 @@ public class InventoryService {
 
         // 각 상품별 새 Inventory 생성
         LocalDate prevStartDate = currentPeriod.getStartDate();
-        LocalDate prevEndDate = reportDate.minusDays(1);
+        LocalDate prevEndDate = lastDate;
         String prevStartDateStr = prevStartDate.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
         String prevEndDateStr = prevEndDate.format(DateTimeFormatter.ofPattern("yyyy-MM-dd"));
 
         // yearMonth 결정 (같은 월에 이미 인벤토리가 존재하면 suffix 추가하여 unique constraint 충돌 방지)
-        String baseYearMonth = YearMonth.from(reportDate).format(DateTimeFormatter.ofPattern("yyyy-MM"));
+        String baseYearMonth = YearMonth.from(nextStartDate).format(DateTimeFormatter.ofPattern("yyyy-MM"));
         String newYearMonth = baseYearMonth;
         if (!inventoryRepository.findByYearMonth(baseYearMonth).isEmpty()) {
             int suffix = 2;
@@ -567,6 +613,28 @@ public class InventoryService {
 
             inventoryRepository.save(newInventory);
         }
+
+        activityLogService.logUpdate("PERIOD", currentPeriod.getId(), currentPeriod.getName(),
+                "최종보고완료 (마감일 " + lastDate + ", 새 기간: " + nextPeriodName + ")");
+        return nextPeriodName;
+    }
+
+    /**
+     * 기간 이름 자동 생성 (yyyy-MM).
+     * 월말에 시작하는 기간은 다음 달 이름을 쓴다 (예: 2026-11-29 시작 → 2026-12).
+     * 같은 이름이 이미 있으면 "2027-01 2차"처럼 차수를 붙인다.
+     */
+    private String generatePeriodName(LocalDate startDate) {
+        String baseName = YearMonth.from(startDate.plusDays(15)).toString();
+        List<String> existingNames = reportPeriodRepository.findAll().stream()
+                .map(ReportPeriod::getName)
+                .collect(Collectors.toList());
+
+        String name = baseName;
+        for (int round = 2; existingNames.contains(name); round++) {
+            name = baseName + " " + round + "차";
+        }
+        return name;
     }
 
     /**
